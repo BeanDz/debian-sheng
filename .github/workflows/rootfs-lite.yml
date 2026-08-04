@@ -1125,6 +1125,22 @@ jobs:
             gnome-shell gnome-session gnome-terminal \
             gdm3 firefox-esr \
             gnome-control-center
+
+          # The SSC stack exposes an ambient-light sensor whose values are not
+          # calibrated for sheng. Prevent GNOME from reducing the panel
+          # backlight to an unusable level until that sensor is calibrated.
+          sudo tee "$ROOTFS_MOUNT/usr/share/glib-2.0/schemas/99-sheng-gnome.gschema.override" << 'EOF'
+          [org.gnome.settings-daemon.plugins.power]
+          ambient-enabled=false
+          idle-dim=false
+          EOF
+          sudo chroot "$ROOTFS_MOUNT" \
+            glib-compile-schemas /usr/share/glib-2.0/schemas
+
+          test "$(sudo chroot "$ROOTFS_MOUNT" \
+            gsettings get org.gnome.settings-daemon.plugins.power ambient-enabled)" = "false"
+          test "$(sudo chroot "$ROOTFS_MOUNT" \
+            gsettings get org.gnome.settings-daemon.plugins.power idle-dim)" = "false"
           echo "✓ GNOME installed"
 
       - name: "Install KDE Plasma"
