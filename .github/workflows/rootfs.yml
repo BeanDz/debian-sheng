@@ -29,6 +29,14 @@ on:
         type: boolean
         default: false
 
+      gnome_session:
+        description: 'GNOME session type'
+        type: choice
+        options:
+          - 'wayland'
+          - 'xorg'
+        default: 'wayland'
+
       autologin:
         description: 'Autologin'
         type: boolean
@@ -1141,12 +1149,26 @@ jobs:
       - name: "Install GNOME"
         if: ${{ inputs.desktop == 'GNOME' }}
         run: |
+          echo "sddm shared/default-x-display-manager select sddm" | \
+            sudo chroot "$ROOTFS_MOUNT" debconf-set-selections
           sudo chroot "$ROOTFS_MOUNT" apt-get update
-          sudo chroot "$ROOTFS_MOUNT" apt-get install -y \
-            gnome-shell gnome-session gnome-terminal \
-            gdm3 firefox-esr \
-            gnome-control-center
-          echo "✓ GNOME installed"
+          sudo chroot "$ROOTFS_MOUNT" env DEBIAN_FRONTEND=noninteractive \
+            apt-get install -y \
+              gnome-core gnome-session-xsession \
+              sddm firefox-esr \
+              pipewire-alsa
+
+          # The SSC stack exposes an ambient-light sensor. Keep GNOME from
+          # changing the panel backlight automatically until its values are
+          # calibrated for sheng. Users can still enable these settings later.
+          sudo tee "$ROOTFS_MOUNT/usr/share/glib-2.0/schemas/99-sheng-gnome.gschema.override" << 'EOF'
+          [org.gnome.settings-daemon.plugins.power]
+          ambient-enabled=false
+          idle-dim=false
+          EOF
+          sudo chroot "$ROOTFS_MOUNT" \
+            glib-compile-schemas /usr/share/glib-2.0/schemas
+          echo "✓ GNOME core desktop installed"
 
       - name: "Install KDE Plasma"
         if: ${{ inputs.desktop == 'KDE Plasma' }}
@@ -1172,13 +1194,6 @@ jobs:
             kde-config-plymouth plymouth-theme-breeze
           echo "✓ KDE Plasma Plymouth settings installed"
 
-      - name: "Configure GDM"
-        if: ${{ inputs.desktop == 'GNOME' && (!inputs.autologin) }}
-        run: |
-          sudo chroot "$ROOTFS_MOUNT" systemctl enable gdm3
-          sudo chroot "$ROOTFS_MOUNT" systemctl set-default graphical.target
-          echo "✓ GDM enabled (manual login)"
-
       - name: "Configure SDDM"
         if: ${{ inputs.desktop == 'KDE Plasma' && (!inputs.autologin) }}
         run: |
@@ -1186,18 +1201,43 @@ jobs:
           sudo chroot "$ROOTFS_MOUNT" systemctl set-default graphical.target
           echo "✓ SDDM enabled (manual login)"
 
-      - name: "Configure GDM with Autologin"
-        if: ${{ inputs.desktop == 'GNOME' && inputs.autologin }}
+      - name: "Configure SDDM for GNOME"
+        if: ${{ inputs.desktop == 'GNOME' }}
         run: |
-          sudo mkdir -p "$ROOTFS_MOUNT/etc/gdm3"
-          sudo tee "$ROOTFS_MOUNT/etc/gdm3/daemon.conf" << EOF
-          [daemon]
-          AutomaticLoginEnable=true
-          AutomaticLogin=${{ inputs.username }}
+          if [[ "${{ inputs.gnome_session }}" == "xorg" ]]; then
+            GNOME_SESSION="gnome-xorg"
+          else
+            GNOME_SESSION="gnome-wayland"
+          fi
+
+          sudo mkdir -p \
+            "$ROOTFS_MOUNT/etc/sddm.conf.d" \
+            "$ROOTFS_MOUNT/etc/systemd/system"
+          sudo tee "$ROOTFS_MOUNT/etc/sddm.conf.d/10-sheng-gnome.conf" << EOF
+          [General]
+          DisplayServer=x11
           EOF
-          sudo chroot "$ROOTFS_MOUNT" systemctl enable gdm3
+
+          if [[ "${{ inputs.autologin }}" == "true" ]]; then
+            sudo tee -a "$ROOTFS_MOUNT/etc/sddm.conf.d/10-sheng-gnome.conf" << EOF
+
+          [Autologin]
+          User=${{ inputs.username }}
+          Session=$GNOME_SESSION
+          Relogin=false
+          EOF
+          fi
+
+          # gnome-core installs GDM as a dependency. Keep it installed for a
+          # complete GNOME stack, but use the SDDM path already proven by KDE.
+          sudo chroot "$ROOTFS_MOUNT" systemctl disable gdm3.service || true
+          sudo ln -sfn /lib/systemd/system/sddm.service \
+            "$ROOTFS_MOUNT/etc/systemd/system/display-manager.service"
+          echo /usr/bin/sddm | \
+            sudo tee "$ROOTFS_MOUNT/etc/X11/default-display-manager"
+          sudo chroot "$ROOTFS_MOUNT" systemctl enable sddm.service
           sudo chroot "$ROOTFS_MOUNT" systemctl set-default graphical.target
-          echo "✓ GDM autologin configured for ${{ inputs.username }}"
+          echo "✓ SDDM configured for GNOME session: $GNOME_SESSION"
 
       - name: "Configure SDDM with Autologin"
         if: ${{ inputs.desktop == 'KDE Plasma' && inputs.autologin }}
@@ -1221,6 +1261,33 @@ jobs:
         run: |
           sudo chroot "$ROOTFS_MOUNT" systemctl enable NetworkManager
           echo "✓ NetworkManager enabled"
+
+      - name: "Validate GNOME Display Stack"
+        if: ${{ inputs.desktop == 'GNOME' }}
+        run: |
+          if [[ "${{ inputs.gnome_session }}" == "xorg" ]]; then
+            SESSION_FILE="/usr/share/xsessions/gnome-xorg.desktop"
+          else
+            SESSION_FILE="/usr/share/wayland-sessions/gnome-wayland.desktop"
+          fi
+
+          sudo test -f "$ROOTFS_MOUNT$SESSION_FILE"
+          sudo test -x "$ROOTFS_MOUNT/usr/bin/sddm"
+          sudo chroot "$ROOTFS_MOUNT" systemctl is-enabled sddm.service
+
+          if sudo chroot "$ROOTFS_MOUNT" \
+            systemctl is-enabled gdm3.service >/dev/null 2>&1; then
+            echo "Error: GDM must not be enabled in the GNOME image"
+            exit 1
+          fi
+
+          DISPLAY_MANAGER=$(sudo readlink \
+            "$ROOTFS_MOUNT/etc/systemd/system/display-manager.service")
+          if [[ "$(basename "$DISPLAY_MANAGER")" != "sddm.service" ]]; then
+            echo "Error: display-manager.service does not point to SDDM"
+            exit 1
+          fi
+          echo "✓ GNOME display stack validated ($SESSION_FILE via SDDM)"
 
       # ----------------------------------------------------------------
       # Finalize & Unmount
